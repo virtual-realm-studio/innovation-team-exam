@@ -1,0 +1,7 @@
+name = "innovation-team-exam"
+main = "./worker.js"
+compatibility_date = "2026-03-01"
+
+# 静态资源目录设为根目录
+[assets]
+directory = "./"
