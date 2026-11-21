@@ -1,1 +1,7 @@
-/:splat  /  302
+# 为根路径和存在的文件明确放行（可选，但推荐）
+/        /index.html   200
+/index.html /index.html 200
+/favicon.ico /favicon.ico 200
+
+# 捕获所有其他路径，并重定向到根目录
+/*       /             302
