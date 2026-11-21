@@ -5,6 +5,7 @@ workers_dev = false
 [assets]
 directory = "./"
 not_found_handling = "none"
+html_handling = "none"
 
 [observability]
 enabled = false
