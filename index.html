@@ -10163,7 +10163,12 @@ function addRankAndDrawListeners() {
                 return null;
             }
             const current = parseExamSnapshotRaw(currentRaw);
-            if (current) return current;
+            if (current) {
+                try {
+                    localStorage.removeItem(EXAM_SNAPSHOT_PENDING_KEY);
+                } catch (e) {}
+                return current;
+            }
 
             let backupRaw = null;
             try {
@@ -10188,7 +10193,11 @@ function addRankAndDrawListeners() {
             }
             if (currentRaw !== null || backupRaw !== null) {
                 clearExamSnapshotStorage();
+                return null;
             }
+            try {
+                localStorage.removeItem(EXAM_SNAPSHOT_PENDING_KEY);
+            } catch (e) {}
             return null;
         }
 
@@ -10534,6 +10543,8 @@ function addRankAndDrawListeners() {
 
         function applyExamNetworkProbeResult(ok) {
             if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            const browserOffline = isBrowserOffline();
+            if (ok && browserOffline) ok = false;
             if (ok) {
                 if (examState.networkPaused) {
                     examNetworkProbeStatus = '';
@@ -10543,9 +10554,11 @@ function addRankAndDrawListeners() {
                     showFloatingNotification("网络已恢复，考试继续");
                 }
             } else if (!examState.networkPaused) {
-                setExamNetworkPaused(true, { status: '考试源连接异常，正在尝试重新连接...' });
+                setExamNetworkPaused(true, {
+                    status: browserOffline ? '网络已断开，正在等待网络恢复...' : '考试源连接异常，正在尝试重新连接...'
+                });
             } else {
-                examNetworkProbeStatus = '考试源连接异常，正在尝试重新连接...';
+                examNetworkProbeStatus = browserOffline ? '网络已断开，正在等待网络恢复...' : '考试源连接异常，正在尝试重新连接...';
                 updatePauseOverlayStatus(examNetworkProbeStatus);
             }
         }
@@ -10567,6 +10580,12 @@ function addRankAndDrawListeners() {
 
         function manualExamNetworkProbe() {
             if (!examState.inProgress || examState.completed || examState.practiceMode || !examState.networkPaused) return;
+            if (isBrowserOffline()) {
+                examNetworkProbeStatus = '网络已断开，正在等待网络恢复...';
+                updatePauseOverlayStatus(examNetworkProbeStatus);
+                scheduleExamNetworkRetry();
+                return;
+            }
             examNetworkProbeStatus = '正在检测考试源连接...';
             updatePauseOverlayStatus(examNetworkProbeStatus);
             runExamNetworkProbe().then(function(ok) {
