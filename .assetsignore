@@ -4,3 +4,9 @@
 
 # Wrangler 本地缓存
 .wrangler/
+
+# 开发测试文件不部署
+node_modules/
+tests/
+package.json
+package-lock.json

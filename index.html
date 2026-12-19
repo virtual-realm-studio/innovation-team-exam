@@ -1786,6 +1786,22 @@ input:checked+.slider:before {
     margin: 4px;
 }
 
+.pause-network-status {
+    font-size: 13px;
+    color: #fbbf24 !important;
+}
+
+.exam-abandon-row {
+    margin-top: 14px;
+    text-align: center;
+}
+
+.exam-abandon-row .btn {
+    font-size: 13px;
+    padding: 8px 20px;
+    opacity: 0.75;
+}
+
 .keyboard-shortcuts {
     background: rgba(255, 255, 255, 0.02);
     border-radius: 10px;
@@ -3130,6 +3146,10 @@ input:checked+.slider:before {
             <div class="exam-controls">
                 <button class="btn btn-secondary" id="prev-question-btn" disabled>上一题</button>
                 <button class="btn" id="next-question-btn">下一题</button>
+            </div>
+
+            <div class="exam-abandon-row">
+                <button class="btn btn-secondary" id="abandon-exam-btn" type="button">放弃本次考试</button>
             </div>
             
             <div class="keyboard-shortcuts">
@@ -6769,8 +6789,34 @@ input:checked+.slider:before {
             timerInterval: null,
             completed: false,
             startTime: null,
-            paused: false
+            paused: false,
+            manualPaused: false,
+            networkPaused: false,
+            practiceMode: false,
+            inProgress: false,
+            abandoned: false
         };
+
+        // 独立考试快照（与 innovationTeamExamData 兼容并存，页面完全独立于客户端）
+        const EXAM_SNAPSHOT_KEY = 'innovationTeamExamSnapshot';
+        const EXAM_SNAPSHOT_BACKUP_KEY = 'innovationTeamExamSnapshotBackup';
+        const EXAM_SNAPSHOT_PENDING_KEY = 'innovationTeamExamSnapshotPending';
+        const EXAM_SNAPSHOT_SCHEMA_VERSION = 1;
+        const EXAM_QUESTION_BANK_VERSION = 1;
+        const EXAM_SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
+        const EXAM_SNAPSHOT_THROTTLE_MS = 300;
+        const EXAM_NETWORK_DEFAULT_CONFIG = {
+            probeUrl: 'favicon.ico',
+            timeoutMs: 4000,
+            retryMs: 3000,
+            healthCheckMs: 30000
+        };
+        let examSnapshotSaveTimer = null;
+        let examSnapshotLastSaveAt = 0;
+        let examNetworkProbeInFlight = null;
+        let examNetworkRetryTimer = null;
+        let examNetworkHealthTimer = null;
+        let examNetworkProbeStatus = '';
         
         let audioContext = null;
         let isFullscreen = false;
@@ -6802,6 +6848,7 @@ input:checked+.slider:before {
         initTheme();
         initEventListeners();
         initNetworkStatus();
+        restoreExamFromSnapshot();
         startMultiplayerSystem();
         showNotification("欢迎使用创新队考试系统！");
 });
@@ -8986,6 +9033,7 @@ function addRankAndDrawListeners() {
             });
             
             document.getElementById('prev-question-btn').addEventListener('click', () => {
+                if (isExamPaused()) return;
                 const exam = examData[userData.currentExam];
                 if (examState.currentQuestion > 0) {
                     showQuestion(examState.currentQuestion - 1, exam);
@@ -8993,6 +9041,7 @@ function addRankAndDrawListeners() {
             });
             
             document.getElementById('next-question-btn').addEventListener('click', () => {
+                if (isExamPaused()) return;
                 const exam = examData[userData.currentExam];
                 if (examState.currentQuestion < exam.questions.length - 1) {
                     showQuestion(examState.currentQuestion + 1, exam);
@@ -9004,6 +9053,10 @@ function addRankAndDrawListeners() {
             });
             
             document.getElementById('mark-question-btn').addEventListener('click', markCurrentQuestion);
+            const abandonExamBtn = document.getElementById('abandon-exam-btn');
+            if (abandonExamBtn) {
+                abandonExamBtn.addEventListener('click', abandonCurrentExam);
+            }
             
             document.getElementById('fullscreen-btn').addEventListener('click', toggleFullscreen);
             document.getElementById('exam-pause-btn').addEventListener('click', togglePauseExam);
@@ -9086,6 +9139,16 @@ function addRankAndDrawListeners() {
             document.getElementById('refresh-leaderboard-btn').addEventListener('click', updateLeaderboard);
             
             document.addEventListener('keydown', handleKeyboardShortcuts);
+
+            document.addEventListener('visibilitychange', function() {
+                if (document.visibilityState === 'hidden') {
+                    flushExamSnapshotSave();
+                } else if (document.visibilityState === 'visible' && examState.inProgress && examState.networkPaused && !examState.completed && !examState.practiceMode) {
+                    refreshExamNetworkState();
+                }
+            });
+            window.addEventListener('pagehide', flushExamSnapshotSave);
+            window.addEventListener('beforeunload', flushExamSnapshotSave);
             
             setInterval(autoSaveProgress, 30000);
             
@@ -9216,7 +9279,7 @@ function addRankAndDrawListeners() {
         
         function handleKeyboardShortcuts(e) {
             const exam = examData[userData.currentExam];
-            if (!exam || !examState.timerInterval) return;
+            if (!exam || !examState.timerInterval || !examState.inProgress || examState.completed || isExamPaused()) return;
             
             switch(e.key) {
                 case 'ArrowLeft':
@@ -9253,12 +9316,20 @@ function addRankAndDrawListeners() {
                 isOnline = true;
                 updateConnectionStatus();
                 showAlert("网络已连接", "success");
+                if (examState.inProgress && !examState.completed && !examState.practiceMode) {
+                    scheduleExamSnapshotSave();
+                    refreshExamNetworkState();
+                }
             });
             
             window.addEventListener('offline', () => {
                 isOnline = false;
                 updateConnectionStatus();
                 showAlert("网络已断开，请检查连接", "warning");
+                if (examState.inProgress && !examState.completed && !examState.practiceMode) {
+                    setExamNetworkPaused(true, { status: '网络已断开，正在等待网络恢复...' });
+                    scheduleExamSnapshotSave();
+                }
             });
         }
         
@@ -9462,6 +9533,7 @@ function addRankAndDrawListeners() {
         
         function markCurrentQuestion() {
             if (!userData.currentExam || examState.currentQuestion === undefined) return;
+            if (isExamPaused() || examState.completed) return;
             
             const key = `${userData.currentExam}_${examState.currentQuestion}`;
             
@@ -9475,6 +9547,9 @@ function addRankAndDrawListeners() {
             
             updateNavigationButtons(examData[userData.currentExam]);
             saveUserData();
+            if (!examState.practiceMode) {
+                scheduleExamSnapshotSave();
+            }
         }
         
         function updateNavigationButtons(exam) {
@@ -9574,12 +9649,18 @@ function addRankAndDrawListeners() {
         
         function startExam(examType) {
             const exam = examData[examType];
+            if (!exam) return;
             
             let questions = [...exam.questions];
             if (userData.settings.randomOrder) {
                 questions = shuffleArray(questions);
             }
             
+            clearExamSnapshotStorage();
+            stopExamNetworkWatch();
+            examNetworkProbeStatus = '';
+            userData.currentExam = examType;
+            const offlineAtStart = isBrowserOffline();
             examState = {
                 currentQuestion: 0,
                 answers: new Array(questions.length).fill(null),
@@ -9587,14 +9668,32 @@ function addRankAndDrawListeners() {
                 timerInterval: null,
                 completed: false,
                 startTime: new Date(),
-                paused: false
+                paused: offlineAtStart,
+                manualPaused: false,
+                networkPaused: offlineAtStart,
+                practiceMode: false,
+                inProgress: true,
+                abandoned: false
             };
             
             document.getElementById('exam-page-title').textContent = exam.title;
             
             initQuestionNavigation(exam);
             showQuestion(0, exam);
-            startTimer();
+            startExamNetworkWatch();
+            if (examState.networkPaused) {
+                showPauseOverlay();
+                if (!offlineAtStart) {
+                    refreshExamNetworkState();
+                } else {
+                    scheduleExamNetworkRetry();
+                }
+            } else {
+                hidePauseOverlay();
+                startTimer();
+            }
+            updateExamInteractivity();
+            saveExamSnapshotNow();
             
             showFloatingNotification("考试开始，祝您好运！");
             
@@ -9623,7 +9722,10 @@ function addRankAndDrawListeners() {
                 const button = document.createElement('button');
                 button.className = 'question-btn';
                 button.textContent = index + 1;
-                button.addEventListener('click', () => showQuestion(index, exam));
+                button.addEventListener('click', () => {
+                    if (isExamPaused()) return;
+                    showQuestion(index, exam);
+                });
                 navContainer.appendChild(button);
             });
         }
@@ -9656,6 +9758,9 @@ function addRankAndDrawListeners() {
             } else {
                 document.getElementById('next-question-btn').textContent = '下一题';
             }
+            if (!examState.practiceMode) {
+                scheduleExamSnapshotSave();
+            }
         }
         
         function showChoiceQuestion(question, exam) {
@@ -9671,6 +9776,7 @@ function addRankAndDrawListeners() {
                 }
                 optionElement.textContent = `${String.fromCharCode(65 + index)}. ${option}`;
                 optionElement.addEventListener('click', () => {
+                    if (isExamPaused() || examState.completed) return;
                     document.querySelectorAll('.option').forEach(opt => {
                         opt.classList.remove('selected');
                     });
@@ -9679,6 +9785,9 @@ function addRankAndDrawListeners() {
                     updateNavigationButtons(exam);
                     if (userData.settings.autoSave) {
                         saveUserData();
+                    }
+                    if (!examState.practiceMode) {
+                        scheduleExamSnapshotSave();
                     }
                 });
                 container.appendChild(optionElement);
@@ -9691,39 +9800,53 @@ function addRankAndDrawListeners() {
             
             const input = document.getElementById('text-answer');
             input.value = examState.answers[examState.currentQuestion] || '';
+            input.disabled = isExamPaused();
             
-            input.addEventListener('input', () => {
+            input.oninput = () => {
+                if (isExamPaused() || examState.completed) {
+                    input.value = examState.answers[examState.currentQuestion] || '';
+                    return;
+                }
                 examState.answers[examState.currentQuestion] = input.value;
                 updateNavigationButtons(exam);
                 if (userData.settings.autoSave) {
                     saveUserData();
                 }
-            });
+                if (!examState.practiceMode) {
+                    scheduleExamSnapshotSave();
+                }
+            };
         }
         
         function startTimer() {
+            if (examState.timerInterval) {
+                clearInterval(examState.timerInterval);
+                examState.timerInterval = null;
+            }
             updateTimerDisplay();
+            if (!examState.inProgress || examState.completed || examState.practiceMode || isExamPaused()) return;
             
             examState.timerInterval = setInterval(() => {
-                if (!examState.paused) {
-                    examState.timeRemaining--;
-                    updateTimerDisplay();
-                    
-                    if (userData.settings.timeAlert) {
-                        if (examState.timeRemaining === 300) {
-                            showAlert("考试剩余5分钟！", "warning");
-                            playCountdownSound();
-                        } else if (examState.timeRemaining === 60) {
-                            showAlert("考试剩余1分钟！", "danger");
-                            playCountdownSound();
-                        }
+                if (!examState.inProgress || examState.completed || examState.practiceMode || isExamPaused()) return;
+                if (examState.timeRemaining > 0) examState.timeRemaining--;
+                updateTimerDisplay();
+                
+                if (userData.settings.timeAlert) {
+                    if (examState.timeRemaining === 300) {
+                        showAlert("考试剩余5分钟！", "warning");
+                        playCountdownSound();
+                    } else if (examState.timeRemaining === 60) {
+                        showAlert("考试剩余1分钟！", "danger");
+                        playCountdownSound();
                     }
-                    
-                    if (examState.timeRemaining <= 0) {
-                        clearInterval(examState.timerInterval);
-                        showAlert("考试时间到！", "warning");
-                        submitExam();
-                    }
+                }
+                
+                if (examState.timeRemaining <= 0) {
+                    examState.timeRemaining = 0;
+                    clearInterval(examState.timerInterval);
+                    examState.timerInterval = null;
+                    showAlert("考试时间到！", "warning");
+                    submitExam();
                 }
             }, 1000);
         }
@@ -9788,19 +9911,69 @@ function addRankAndDrawListeners() {
             oscillator.stop(audioContext.currentTime + 0.3);
         }
         
+        function isExamPaused() {
+            return !!(examState.manualPaused || examState.networkPaused || examState.paused);
+        }
+
+        function formatPauseTime(seconds) {
+            const safe = Math.max(0, Math.floor(Number(seconds) || 0));
+            return `${String(Math.floor(safe / 60)).padStart(2, '0')}:${String(safe % 60).padStart(2, '0')}`;
+        }
+
         function togglePauseExam() {
-            examState.paused = !examState.paused;
-            
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            if (examState.networkPaused) {
+                showPauseOverlay();
+                return;
+            }
+            examState.manualPaused = !examState.manualPaused;
+            syncExamPauseState();
+        }
+
+        function resumeManualPause() {
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            examState.manualPaused = false;
+            syncExamPauseState();
+        }
+
+        function syncExamPauseState() {
+            examState.paused = !!(examState.manualPaused || examState.networkPaused);
             if (examState.paused) {
-                clearInterval(examState.timerInterval);
+                if (examState.timerInterval) {
+                    clearInterval(examState.timerInterval);
+                    examState.timerInterval = null;
+                }
                 showPauseOverlay();
             } else {
-                startTimer();
                 hidePauseOverlay();
+                if (examState.inProgress && !examState.completed && !examState.practiceMode) {
+                    startTimer();
+                }
             }
+            updateExamInteractivity();
+            scheduleExamSnapshotSave();
         }
-        
+
+        function updateExamInteractivity() {
+            const paused = isExamPaused();
+            const input = document.getElementById('text-answer');
+            if (input) input.disabled = paused;
+            const markBtn = document.getElementById('mark-question-btn');
+            if (markBtn) markBtn.disabled = paused;
+            const nextBtn = document.getElementById('next-question-btn');
+            if (nextBtn) nextBtn.disabled = paused;
+            const prevBtn = document.getElementById('prev-question-btn');
+            if (prevBtn) prevBtn.disabled = paused || examState.currentQuestion === 0;
+            const abandonBtn = document.getElementById('abandon-exam-btn');
+            if (abandonBtn) abandonBtn.disabled = paused;
+            const options = document.getElementById('options-container');
+            if (options) options.classList.toggle('options-paused', paused);
+        }
+
         function showPauseOverlay() {
+            const existing = document.getElementById('pause-overlay');
+            if (existing) existing.remove();
+
             const overlay = document.createElement('div');
             overlay.className = 'pause-overlay';
             overlay.id = 'pause-overlay';
@@ -9808,30 +9981,36 @@ function addRankAndDrawListeners() {
             const content = document.createElement('div');
             content.className = 'pause-content';
             
-            content.innerHTML = `
-                <h2>考试已暂停</h2>
-                <p>剩余时间: <span id="pause-time">${Math.floor(examState.timeRemaining / 60)}:${examState.timeRemaining % 60}</span></p>
-                <button class="btn" id="resume-exam-btn">继续考试</button>
-                <button class="btn btn-secondary" id="save-exit-btn">保存并退出</button>
-            `;
+            if (examState.networkPaused) {
+                content.innerHTML = `
+                    <h2>网络异常，考试已暂停</h2>
+                    <p>检测到网络连接中断，计时与作答已冻结，网络恢复后将自动继续。</p>
+                    <p>剩余时间: <span id="pause-time">${formatPauseTime(examState.timeRemaining)}</span></p>
+                    <p class="pause-network-status" id="pause-network-status">${examNetworkProbeStatus || '正在检测考试源连接...'}</p>
+                    <button class="btn" id="retry-network-btn">立即重试</button>
+                    <button class="btn btn-secondary" id="save-exit-btn">保存并退出</button>
+                    <button class="btn btn-danger" id="pause-abandon-btn">放弃本次考试</button>
+                `;
+            } else {
+                content.innerHTML = `
+                    <h2>考试已暂停</h2>
+                    <p>剩余时间: <span id="pause-time">${formatPauseTime(examState.timeRemaining)}</span></p>
+                    <button class="btn" id="resume-exam-btn">继续考试</button>
+                    <button class="btn btn-secondary" id="save-exit-btn">保存并退出</button>
+                    <button class="btn btn-danger" id="pause-abandon-btn">放弃本次考试</button>
+                `;
+            }
             
             overlay.appendChild(content);
             document.body.appendChild(overlay);
             
-            document.getElementById('resume-exam-btn').addEventListener('click', () => {
-                examState.paused = false;
-                startTimer();
-                hidePauseOverlay();
-            });
-            
-            document.getElementById('save-exit-btn').addEventListener('click', () => {
-                saveExamProgress();
-                examState.paused = false;
-                clearInterval(examState.timerInterval);
-                hidePauseOverlay();
-                showPage('home-page');
-                showAlert("考试进度已保存", "success");
-            });
+            if (examState.networkPaused) {
+                document.getElementById('retry-network-btn').addEventListener('click', manualExamNetworkProbe);
+            } else {
+                document.getElementById('resume-exam-btn').addEventListener('click', resumeManualPause);
+            }
+            document.getElementById('save-exit-btn').addEventListener('click', saveAndExitExam);
+            document.getElementById('pause-abandon-btn').addEventListener('click', abandonCurrentExam);
         }
         
         function hidePauseOverlay() {
@@ -9840,8 +10019,376 @@ function addRankAndDrawListeners() {
                 overlay.remove();
             }
         }
-        
+
+        function updatePauseOverlayStatus(statusText) {
+            const statusEl = document.getElementById('pause-network-status');
+            if (statusEl) statusEl.textContent = statusText;
+            const timeEl = document.getElementById('pause-time');
+            if (timeEl) timeEl.textContent = formatPauseTime(examState.timeRemaining);
+        }
+
+        function saveAndExitExam() {
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            examState.manualPaused = true;
+            examState.paused = true;
+            saveExamProgress();
+            stopExamNetworkWatch();
+            if (examState.timerInterval) {
+                clearInterval(examState.timerInterval);
+                examState.timerInterval = null;
+            }
+            examState.inProgress = false;
+            examState.paused = false;
+            examState.manualPaused = false;
+            examState.networkPaused = false;
+            examNetworkProbeStatus = '';
+            hidePauseOverlay();
+            updateExamInteractivity();
+            showPage('home-page');
+            showAlert("考试进度已保存", "success");
+        }
+
+        function abandonCurrentExam() {
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            if (!confirm('您确定要放弃本次考试吗？放弃后将清除本次考试进度，且不会记录成绩、完成或缺考。')) return;
+            examState.abandoned = true;
+            examState.inProgress = false;
+            if (examState.timerInterval) {
+                clearInterval(examState.timerInterval);
+                examState.timerInterval = null;
+            }
+            stopExamNetworkWatch();
+            clearExamSnapshotStorage();
+            hidePauseOverlay();
+            examState.paused = false;
+            examState.manualPaused = false;
+            examState.networkPaused = false;
+            examNetworkProbeStatus = '';
+            userData.examProgress = {
+                currentExam: null,
+                answers: [],
+                timeSpent: 0,
+                lastSaved: null
+            };
+            saveUserData();
+            updateExamInteractivity();
+            showPage('home-page');
+            showFloatingNotification("已放弃本次考试");
+        }
+
+        // ============ 考试快照（独立 localStorage 键、原子写入、备份回退） ============
+        function isPlainSnapshotObject(value) {
+            return value !== null && typeof value === 'object' && !Array.isArray(value);
+        }
+
+        function isValidExamSnapshot(snapshot) {
+            if (!isPlainSnapshotObject(snapshot)) return false;
+            if (snapshot.schemaVersion !== EXAM_SNAPSHOT_SCHEMA_VERSION) return false;
+            if (typeof snapshot.examId !== 'string' || !Object.prototype.hasOwnProperty.call(examData, snapshot.examId)) return false;
+            const exam = examData[snapshot.examId];
+            if (typeof snapshot.examTitle !== 'string' || snapshot.examTitle !== exam.title) return false;
+            if (snapshot.questionBankVersion !== EXAM_QUESTION_BANK_VERSION) return false;
+            if (snapshot.timeLimit !== exam.timeLimit) return false;
+            if (!Array.isArray(snapshot.answers) || snapshot.answers.length !== exam.questions.length) return false;
+            for (let i = 0; i < snapshot.answers.length; i++) {
+                const answer = snapshot.answers[i];
+                const question = exam.questions[i];
+                if (answer === null) continue;
+                if (question.type === 'choice') {
+                    if (!Number.isInteger(answer) || answer < 0 || answer >= question.options.length) return false;
+                } else if (question.type === 'fill') {
+                    if (typeof answer !== 'string') return false;
+                } else if (typeof answer !== 'string' && typeof answer !== 'number') {
+                    return false;
+                }
+            }
+            if (!Number.isInteger(snapshot.currentQuestion) || snapshot.currentQuestion < 0 || snapshot.currentQuestion >= exam.questions.length) return false;
+            if (!isPlainSnapshotObject(snapshot.markedQuestions)) return false;
+            const markedKeys = Object.keys(snapshot.markedQuestions);
+            for (let i = 0; i < markedKeys.length; i++) {
+                const key = markedKeys[i];
+                if (!key.startsWith(snapshot.examId + '_')) return false;
+                const index = Number(key.slice(snapshot.examId.length + 1));
+                if (!Number.isInteger(index) || index < 0 || index >= exam.questions.length) return false;
+            }
+            if (typeof snapshot.timeRemaining !== 'number' || !Number.isFinite(snapshot.timeRemaining) || snapshot.timeRemaining < 0) return false;
+            if (typeof snapshot.paused !== 'boolean') return false;
+            const savedAtValid = (typeof snapshot.savedAt === 'string' && Number.isFinite(Date.parse(snapshot.savedAt))) ||
+                (typeof snapshot.savedAt === 'number' && Number.isFinite(snapshot.savedAt));
+            if (!savedAtValid) return false;
+            if (typeof snapshot.completed !== 'boolean' || typeof snapshot.abandoned !== 'boolean') return false;
+            return true;
+        }
+
+        function parseExamSnapshotObject(raw) {
+            if (typeof raw !== 'string' || !raw) return null;
+            try {
+                const parsed = JSON.parse(raw);
+                return isPlainSnapshotObject(parsed) ? parsed : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function parseExamSnapshotRaw(raw) {
+            const parsed = parseExamSnapshotObject(raw);
+            return parsed && isValidExamSnapshot(parsed) ? parsed : null;
+        }
+
+        function clearExamSnapshotStorage() {
+            if (examSnapshotSaveTimer) {
+                clearTimeout(examSnapshotSaveTimer);
+                examSnapshotSaveTimer = null;
+            }
+            try {
+                localStorage.removeItem(EXAM_SNAPSHOT_KEY);
+                localStorage.removeItem(EXAM_SNAPSHOT_BACKUP_KEY);
+                localStorage.removeItem(EXAM_SNAPSHOT_PENDING_KEY);
+            } catch (e) {
+                console.warn('清理考试快照失败:', e);
+            }
+            examSnapshotLastSaveAt = 0;
+        }
+
+        function readStoredExamSnapshot() {
+            let currentRaw = null;
+            try {
+                currentRaw = localStorage.getItem(EXAM_SNAPSHOT_KEY);
+            } catch (e) {
+                return null;
+            }
+            const currentObject = parseExamSnapshotObject(currentRaw);
+            if (currentObject && (currentObject.completed === true || currentObject.abandoned === true)) {
+                clearExamSnapshotStorage();
+                return null;
+            }
+            const current = parseExamSnapshotRaw(currentRaw);
+            if (current) return current;
+
+            let backupRaw = null;
+            try {
+                backupRaw = localStorage.getItem(EXAM_SNAPSHOT_BACKUP_KEY);
+            } catch (e) {
+                return null;
+            }
+            const backupObject = parseExamSnapshotObject(backupRaw);
+            if (backupObject && (backupObject.completed === true || backupObject.abandoned === true)) {
+                clearExamSnapshotStorage();
+                return null;
+            }
+            const backup = parseExamSnapshotRaw(backupRaw);
+            if (backup) {
+                try {
+                    localStorage.setItem(EXAM_SNAPSHOT_KEY, backupRaw);
+                    localStorage.removeItem(EXAM_SNAPSHOT_PENDING_KEY);
+                } catch (e) {
+                    console.warn('修复考试快照失败:', e);
+                }
+                return backup;
+            }
+            if (currentRaw !== null || backupRaw !== null) {
+                clearExamSnapshotStorage();
+            }
+            return null;
+        }
+
+        function canSaveExamSnapshot() {
+            const examId = userData.currentExam;
+            const exam = examId && examData[examId];
+            return !!(exam && examState.inProgress && !examState.completed && !examState.abandoned &&
+                !examState.practiceMode && Array.isArray(examState.answers) &&
+                examState.answers.length === exam.questions.length);
+        }
+
+        function buildExamSnapshot() {
+            if (!canSaveExamSnapshot()) return null;
+            const examId = userData.currentExam;
+            const exam = examData[examId];
+            const markedQuestions = {};
+            Object.keys(userData.markedQuestions || {}).forEach(key => {
+                if (key.startsWith(examId + '_') && userData.markedQuestions[key]) {
+                    markedQuestions[key] = true;
+                }
+            });
+            return {
+                schemaVersion: EXAM_SNAPSHOT_SCHEMA_VERSION,
+                examId: examId,
+                examTitle: exam.title,
+                questionBankVersion: EXAM_QUESTION_BANK_VERSION,
+                timeLimit: exam.timeLimit,
+                answers: examState.answers.map(answer => (answer === undefined ? null : answer)),
+                currentQuestion: Math.max(0, Math.min(Number(examState.currentQuestion) || 0, exam.questions.length - 1)),
+                markedQuestions: markedQuestions,
+                timeRemaining: Math.max(0, Math.floor(Number(examState.timeRemaining) || 0)),
+                paused: isExamPaused(),
+                manualPaused: !!examState.manualPaused,
+                networkPaused: !!examState.networkPaused,
+                savedAt: new Date().toISOString(),
+                completed: false,
+                abandoned: false,
+                startTime: examState.startTime ? new Date(examState.startTime).toISOString() : null
+            };
+        }
+
+        function saveExamSnapshotNow() {
+            if (examSnapshotSaveTimer) {
+                clearTimeout(examSnapshotSaveTimer);
+                examSnapshotSaveTimer = null;
+            }
+            const snapshot = buildExamSnapshot();
+            if (!snapshot) return false;
+            let raw;
+            try {
+                raw = JSON.stringify(snapshot);
+            } catch (e) {
+                return false;
+            }
+            try {
+                const currentRaw = localStorage.getItem(EXAM_SNAPSHOT_KEY);
+                if (currentRaw && parseExamSnapshotRaw(currentRaw)) {
+                    localStorage.setItem(EXAM_SNAPSHOT_BACKUP_KEY, currentRaw);
+                } else {
+                    const backupRaw = localStorage.getItem(EXAM_SNAPSHOT_BACKUP_KEY);
+                    if (backupRaw && !parseExamSnapshotRaw(backupRaw)) {
+                        localStorage.removeItem(EXAM_SNAPSHOT_BACKUP_KEY);
+                    }
+                }
+                // 原子写入：先写暂存键并校验，再切换正式键
+                localStorage.setItem(EXAM_SNAPSHOT_PENDING_KEY, raw);
+                if (localStorage.getItem(EXAM_SNAPSHOT_PENDING_KEY) !== raw) {
+                    throw new Error('快照暂存校验失败');
+                }
+                localStorage.setItem(EXAM_SNAPSHOT_KEY, raw);
+                localStorage.removeItem(EXAM_SNAPSHOT_PENDING_KEY);
+                examSnapshotLastSaveAt = Date.now();
+                return true;
+            } catch (e) {
+                try {
+                    localStorage.removeItem(EXAM_SNAPSHOT_PENDING_KEY);
+                } catch (err) {}
+                console.warn('保存考试快照失败:', e);
+                return false;
+            }
+        }
+
+        function scheduleExamSnapshotSave() {
+            if (!canSaveExamSnapshot()) return;
+            const elapsed = Date.now() - examSnapshotLastSaveAt;
+            if (elapsed >= EXAM_SNAPSHOT_THROTTLE_MS) {
+                saveExamSnapshotNow();
+            } else if (!examSnapshotSaveTimer) {
+                examSnapshotSaveTimer = setTimeout(function() {
+                    examSnapshotSaveTimer = null;
+                    saveExamSnapshotNow();
+                }, EXAM_SNAPSHOT_THROTTLE_MS - elapsed);
+            }
+        }
+
+        function flushExamSnapshotSave() {
+            if (examSnapshotSaveTimer) {
+                clearTimeout(examSnapshotSaveTimer);
+                examSnapshotSaveTimer = null;
+            }
+            if (canSaveExamSnapshot()) {
+                saveExamSnapshotNow();
+            }
+        }
+
+        function restoreExamFromSnapshot() {
+            if (examState.inProgress) return false;
+            const snapshot = readStoredExamSnapshot();
+            if (!snapshot) return false;
+            if (snapshot.completed || snapshot.abandoned) {
+                clearExamSnapshotStorage();
+                return false;
+            }
+            const savedAtMs = typeof snapshot.savedAt === 'number' ? snapshot.savedAt : Date.parse(snapshot.savedAt);
+            if (!Number.isFinite(savedAtMs) || Date.now() - savedAtMs > EXAM_SNAPSHOT_TTL_MS) {
+                clearExamSnapshotStorage();
+                return false;
+            }
+            const examId = snapshot.examId;
+            const exam = examData[examId];
+            if (!exam) {
+                clearExamSnapshotStorage();
+                return false;
+            }
+
+            if (!isPlainSnapshotObject(userData.markedQuestions)) userData.markedQuestions = {};
+            Object.keys(userData.markedQuestions).forEach(key => {
+                if (key.startsWith(examId + '_')) delete userData.markedQuestions[key];
+            });
+            Object.keys(snapshot.markedQuestions).forEach(key => {
+                if (snapshot.markedQuestions[key]) userData.markedQuestions[key] = true;
+            });
+
+            const hasNetworkFlag = typeof snapshot.networkPaused === 'boolean';
+            const storedNetworkPaused = hasNetworkFlag ? snapshot.networkPaused : false;
+            const storedManualPaused = typeof snapshot.manualPaused === 'boolean'
+                ? snapshot.manualPaused
+                : (snapshot.paused && !storedNetworkPaused);
+            let manualPaused = storedManualPaused;
+            const browserOffline = (typeof navigator !== 'undefined' && navigator.onLine === false) || !isOnline;
+            let networkPaused = browserOffline || (hasNetworkFlag && storedNetworkPaused);
+            if (snapshot.paused && !manualPaused && !networkPaused) {
+                manualPaused = true;
+            }
+
+            userData.currentExam = examId;
+            examNetworkProbeStatus = '';
+            examState = {
+                currentQuestion: snapshot.currentQuestion,
+                answers: snapshot.answers.slice(),
+                timeRemaining: Math.min(Math.floor(snapshot.timeRemaining), exam.timeLimit),
+                timerInterval: null,
+                completed: false,
+                startTime: snapshot.startTime && Number.isFinite(Date.parse(snapshot.startTime))
+                    ? new Date(snapshot.startTime) : new Date(),
+                paused: false,
+                manualPaused: !!manualPaused,
+                networkPaused: !!networkPaused,
+                practiceMode: false,
+                inProgress: true,
+                abandoned: false
+            };
+            examState.paused = !!(examState.manualPaused || examState.networkPaused);
+
+            showPage('exam-page');
+            document.getElementById('exam-page-title').textContent = exam.title;
+            initQuestionNavigation(exam);
+            showQuestion(examState.currentQuestion, exam);
+
+            // 只有快照明确记录 timeRemaining=0 时才按“时间到”交卷；停机本身不触发交卷
+            if (snapshot.timeRemaining === 0) {
+                examState.timeRemaining = 0;
+                updateTimerDisplay();
+                showAlert("考试时间到！", "warning");
+                submitExam();
+                return true;
+            }
+
+            startExamNetworkWatch();
+            if (examState.networkPaused) {
+                showPauseOverlay();
+                if (!browserOffline) {
+                    refreshExamNetworkState();
+                } else {
+                    scheduleExamNetworkRetry();
+                }
+            } else if (examState.manualPaused) {
+                showPauseOverlay();
+            } else {
+                hidePauseOverlay();
+                startTimer();
+            }
+            updateExamInteractivity();
+            showFloatingNotification("已恢复未完成的考试");
+            scheduleExamSnapshotSave();
+            return true;
+        }
+
         function saveExamProgress() {
+            if (!examData[userData.currentExam] || examState.practiceMode || !examState.inProgress) return;
             userData.examProgress = {
                 currentExam: userData.currentExam,
                 answers: examState.answers,
@@ -9849,28 +10396,242 @@ function addRankAndDrawListeners() {
                 lastSaved: new Date().toISOString()
             };
             saveUserData();
+            if (canSaveExamSnapshot()) {
+                saveExamSnapshotNow();
+            }
         }
         
         function loadExamProgress() {
-            if (userData.examProgress && userData.examProgress.currentExam) {
-                const exam = examData[userData.examProgress.currentExam];
-                if (exam && confirm('检测到未完成的考试，是否继续？')) {
-                    userData.currentExam = userData.examProgress.currentExam;
-                    examState.answers = userData.examProgress.answers;
-                    examState.timeRemaining = userData.examProgress.timeSpent;
-                    
-                    showPage('exam-page');
-                    initQuestionNavigation(exam);
-                    showQuestion(0, exam);
-                    startTimer();
-                    return true;
+            return restoreExamFromSnapshot();
+        }
+
+        // ============ 页面自身网络暂停与可控考试源轻量探测 ============
+        function getExamNetworkConfig() {
+            const defaults = EXAM_NETWORK_DEFAULT_CONFIG;
+            const custom = (typeof window !== 'undefined' && window.__EXAM_NETWORK_CONFIG__ && typeof window.__EXAM_NETWORK_CONFIG__ === 'object')
+                ? window.__EXAM_NETWORK_CONFIG__ : {};
+            const toNumber = (value, fallback, allowZero) => {
+                const num = Number(value);
+                if (Number.isFinite(num) && (allowZero ? num >= 0 : num > 0)) return num;
+                return fallback;
+            };
+            return {
+                probeUrl: typeof custom.probeUrl === 'string' && custom.probeUrl ? custom.probeUrl : defaults.probeUrl,
+                timeoutMs: toNumber(custom.timeoutMs, defaults.timeoutMs, false),
+                retryMs: toNumber(custom.retryMs, defaults.retryMs, false),
+                healthCheckMs: toNumber(custom.healthCheckMs, defaults.healthCheckMs, true)
+            };
+        }
+
+        function isBrowserOffline() {
+            return (typeof navigator !== 'undefined' && navigator.onLine === false) || !isOnline;
+        }
+
+        async function probeExamSource() {
+            if (typeof window !== 'undefined' && typeof window.__EXAM_NETWORK_PROBE__ === 'function') {
+                try {
+                    return !!(await window.__EXAM_NETWORK_PROBE__());
+                } catch (e) {
+                    return false;
                 }
             }
-            return false;
+            const config = getExamNetworkConfig();
+            const separator = config.probeUrl.indexOf('?') === -1 ? '?' : '&';
+            const probeUrl = `${config.probeUrl}${separator}_exam_probe=${Date.now()}`;
+            let timeoutId = null;
+            let controller = null;
+            try {
+                if (typeof AbortController !== 'undefined') {
+                    controller = new AbortController();
+                    timeoutId = setTimeout(() => controller.abort(), config.timeoutMs);
+                }
+                if (typeof fetch !== 'function') {
+                    return !isBrowserOffline();
+                }
+                const response = await fetch(probeUrl, {
+                    method: 'GET',
+                    cache: 'no-store',
+                    credentials: 'same-origin',
+                    signal: controller ? controller.signal : undefined
+                });
+                return !!(response && response.ok);
+            } catch (e) {
+                return false;
+            } finally {
+                if (timeoutId) clearTimeout(timeoutId);
+            }
+        }
+
+        function runExamNetworkProbe() {
+            if (examNetworkProbeInFlight) return examNetworkProbeInFlight;
+            examNetworkProbeInFlight = probeExamSource().then(function(ok) {
+                examNetworkProbeInFlight = null;
+                return ok;
+            }, function() {
+                examNetworkProbeInFlight = null;
+                return false;
+            });
+            return examNetworkProbeInFlight;
+        }
+
+        function stopExamNetworkRetry() {
+            if (examNetworkRetryTimer) {
+                clearInterval(examNetworkRetryTimer);
+                examNetworkRetryTimer = null;
+            }
+        }
+
+        function scheduleExamNetworkRetry() {
+            if (!examState.inProgress || examState.completed || examState.practiceMode || !examState.networkPaused) return;
+            if (examNetworkRetryTimer) return;
+            const config = getExamNetworkConfig();
+            examNetworkRetryTimer = setInterval(function() {
+                if (!examState.inProgress || examState.completed || examState.practiceMode || !examState.networkPaused) {
+                    stopExamNetworkRetry();
+                    return;
+                }
+                // 浏览器明确处于离线状态时等待 online 事件，不主动探测
+                if (isBrowserOffline()) {
+                    examNetworkProbeStatus = '网络已断开，正在等待网络恢复...';
+                    updatePauseOverlayStatus(examNetworkProbeStatus);
+                    return;
+                }
+                runExamNetworkProbe().then(function(ok) {
+                    if (!ok) {
+                        if (examState.networkPaused) {
+                            examNetworkProbeStatus = '考试源连接异常，正在尝试重新连接...';
+                            updatePauseOverlayStatus(examNetworkProbeStatus);
+                        }
+                        return;
+                    }
+                    applyExamNetworkProbeResult(true);
+                });
+            }, config.retryMs);
+        }
+
+        function setExamNetworkPaused(paused, options) {
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            const nextPaused = !!paused;
+            const changed = examState.networkPaused !== nextPaused;
+            examState.networkPaused = nextPaused;
+            if (nextPaused) {
+                examNetworkProbeStatus = (options && options.status) || '正在检测考试源连接...';
+            } else {
+                examNetworkProbeStatus = '';
+                stopExamNetworkRetry();
+            }
+            examState.paused = !!(examState.manualPaused || examState.networkPaused);
+            if (changed) {
+                syncExamPauseState();
+            } else if (nextPaused) {
+                updatePauseOverlayStatus(examNetworkProbeStatus);
+                scheduleExamSnapshotSave();
+            }
+            if (examState.networkPaused) {
+                scheduleExamNetworkRetry();
+            }
+        }
+
+        function applyExamNetworkProbeResult(ok) {
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            if (ok) {
+                if (examState.networkPaused) {
+                    examNetworkProbeStatus = '';
+                    examState.networkPaused = false;
+                    stopExamNetworkRetry();
+                    syncExamPauseState();
+                    showFloatingNotification("网络已恢复，考试继续");
+                }
+            } else if (!examState.networkPaused) {
+                setExamNetworkPaused(true, { status: '考试源连接异常，正在尝试重新连接...' });
+            } else {
+                examNetworkProbeStatus = '考试源连接异常，正在尝试重新连接...';
+                updatePauseOverlayStatus(examNetworkProbeStatus);
+            }
+        }
+
+        function refreshExamNetworkState() {
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            if (isBrowserOffline()) {
+                setExamNetworkPaused(true, { status: '网络已断开，正在等待网络恢复...' });
+                return;
+            }
+            if (examState.networkPaused) {
+                examNetworkProbeStatus = '正在检测考试源连接...';
+                updatePauseOverlayStatus(examNetworkProbeStatus);
+            }
+            runExamNetworkProbe().then(function(ok) {
+                applyExamNetworkProbeResult(ok);
+            });
+        }
+
+        function manualExamNetworkProbe() {
+            if (!examState.inProgress || examState.completed || examState.practiceMode || !examState.networkPaused) return;
+            examNetworkProbeStatus = '正在检测考试源连接...';
+            updatePauseOverlayStatus(examNetworkProbeStatus);
+            runExamNetworkProbe().then(function(ok) {
+                if (!ok) {
+                    examNetworkProbeStatus = '考试源连接异常，请检查网络后重试';
+                    updatePauseOverlayStatus(examNetworkProbeStatus);
+                }
+                applyExamNetworkProbeResult(ok);
+            });
+        }
+
+        function startExamNetworkWatch() {
+            stopExamNetworkWatch();
+            if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+            if (isBrowserOffline()) {
+                setExamNetworkPaused(true, { status: '网络已断开，正在等待网络恢复...' });
+            } else if (examState.networkPaused) {
+                scheduleExamNetworkRetry();
+            } else {
+                // 开始/恢复考试时做一次轻量探测，考试源不可达时立即进入网络暂停
+                runExamNetworkProbe().then(function(ok) {
+                    if (!ok) applyExamNetworkProbeResult(false);
+                });
+            }
+            const config = getExamNetworkConfig();
+            if (config.healthCheckMs > 0) {
+                examNetworkHealthTimer = setInterval(function() {
+                    if (!examState.inProgress || examState.completed || examState.practiceMode) return;
+                    if (examState.networkPaused || document.visibilityState === 'hidden') return;
+                    runExamNetworkProbe().then(function(ok) {
+                        if (!ok) applyExamNetworkProbeResult(false);
+                    });
+                }, config.healthCheckMs);
+            }
+        }
+
+        function stopExamNetworkWatch() {
+            if (examNetworkHealthTimer) {
+                clearInterval(examNetworkHealthTimer);
+                examNetworkHealthTimer = null;
+            }
+            stopExamNetworkRetry();
         }
         
         function submitExam() {
-            clearInterval(examState.timerInterval);
+            if (examState.timerInterval) {
+                clearInterval(examState.timerInterval);
+                examState.timerInterval = null;
+            }
+            if (!examState.practiceMode) {
+                examState.inProgress = false;
+                stopExamNetworkWatch();
+                clearExamSnapshotStorage();
+                hidePauseOverlay();
+                examState.paused = false;
+                examState.manualPaused = false;
+                examState.networkPaused = false;
+                examNetworkProbeStatus = '';
+                userData.examProgress = {
+                    currentExam: null,
+                    answers: [],
+                    timeSpent: 0,
+                    lastSaved: null
+                };
+            }
             
             examState.completed = true;
             const timeSpent = examState.startTime ? 
@@ -10339,6 +11100,9 @@ function addRankAndDrawListeners() {
         
         function startPracticeExam() {
             const questions = userData.practiceMode.questions;
+            stopExamNetworkWatch();
+            examNetworkProbeStatus = '';
+            hidePauseOverlay();
             
             examState = {
                 currentQuestion: 0,
@@ -10346,7 +11110,12 @@ function addRankAndDrawListeners() {
                 timeRemaining: 0,
                 timerInterval: null,
                 completed: false,
-                practiceMode: true
+                practiceMode: true,
+                inProgress: false,
+                paused: false,
+                manualPaused: false,
+                networkPaused: false,
+                abandoned: false
             };
             
             document.getElementById('exam-page-title').textContent = '错题练习';

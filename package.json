@@ -1,0 +1,11 @@
+{
+  "name": "innovation-team-exam",
+  "private": true,
+  "description": "创新队考核页面",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}
