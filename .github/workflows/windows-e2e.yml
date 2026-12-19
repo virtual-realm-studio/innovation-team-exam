@@ -1,0 +1,25 @@
+name: Windows E2E Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  e2e-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run browser E2E tests
+        run: npm test
